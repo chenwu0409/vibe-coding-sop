@@ -34,6 +34,9 @@ STACK_COMMANDS = {
 }
 REVIEW_STAGE = {"constitution": 0, "requirements": 1, "design": 2,
                 "acceptance": 4, "release": 4}
+# A machine anchor replaces a human reviewer for one review kind. Acceptance is
+# never eligible: it is the last human confirmation before delivery.
+MACHINE_ANCHOR_REVIEWS = tuple(name for name in REVIEW_STAGE if name != "acceptance")
 EXCLUDED = {".git", ".sop", "__pycache__", ".venv", "venv", "node_modules",
             "target", "dist", "build", ".pytest_cache", ".mypy_cache", ".jest-cache",
             ".gradle", "coverage", ".next"}
@@ -369,6 +372,57 @@ def task_project(args):
     write_json(root / ".sop/tasks.json", board)
     print(f"任务 {args.task} 已转换为 {target_status}/{target_verification}")
     print("下一步必须更新相关文档并运行 sync；本命令不替代测试、audit 或 checkpoint")
+    return 0
+
+
+def machine_anchor_path(root, name):
+    return root / ".sop/reviews" / (name + ".anchor.json")
+
+
+def review_anchor_project(args):
+    """Record a machine anchor for one review kind.
+
+    A machine anchor replaces a human reviewer for a review kind the project
+    declared in project.json. It never replaces the evidence, the scope binding,
+    or the acceptance confirmation.
+    """
+    root = Path(args.project).resolve()
+    config = load_project(root)
+    spec = requirements(config)
+    name = args.name
+    if name not in spec["reviews"]:
+        raise SopError("当前档位不要求该复核项: " + name)
+    if name not in machine_anchor_reviews(config):
+        raise SopError("该复核项未在 project.json 的 machine_anchor_reviews 中启用: " + name)
+    state_path = root / ".sop/state.json"
+    state = read_json(state_path)
+    if not isinstance(state, dict) or not isinstance(state.get("reviews"), dict):
+        raise SopError("state.json 的 reviews 必须为对象")
+    scope = review_scope(root, config, spec, name)
+    anchor = {"review": name, "scope_sha256": scope,
+              "source_sha256": fingerprint(root),
+              "config_sha256": json_digest(config),
+              "anchored_at": now(), "note": args.note or ""}
+    path = machine_anchor_path(root, name)
+    history = []
+    if path.is_file():
+        try:
+            previous = read_json(path)
+        except (OSError, ValueError, TypeError):
+            previous = {}
+        if isinstance(previous, dict) and isinstance(previous.get("anchors"), list):
+            history = previous["anchors"]
+    anchor["sequence"] = len(history) + 1
+    write_json(path, {"schema_version": 1, "review": name, "anchors": history + [anchor]})
+    state["reviews"][name] = {
+        "status": "snapshot", "reviewer": "",
+        "decision": "机器锚点快照：" + (args.note or "范围哈希绑定，无独立评审人"),
+        "evidence": path.relative_to(root).as_posix(),
+        "sha256": sha(path),
+        "scope_sha256": scope}
+    write_json(state_path, state)
+    print("机器锚点已登记: " + name + " (scope_sha256=" + scope + ")")
+    print("该锚点只绑定范围哈希；范围变化会使其失效并要求重新登记，不能替代真人复核")
     return 0
 
 
@@ -755,6 +809,13 @@ def load_project(root):
     if not isinstance(modules, list) or any(
             item not in MODULES for item in modules):
         raise SopError("modules 含未知项")
+    anchors = config.get("machine_anchor_reviews", [])
+    if not isinstance(anchors, list) or any(
+            not isinstance(item, str) or item not in MACHINE_ANCHOR_REVIEWS
+            for item in anchors):
+        raise SopError("machine_anchor_reviews 含未知项")
+    if len(set(anchors)) != len(anchors):
+        raise SopError("machine_anchor_reviews 不得重复")
     if not isinstance(config.get("commands"), dict):
         raise SopError("commands 必须是对象")
     platform = config.get("platform", {"required": False})
@@ -922,7 +983,10 @@ def init_project(args):
                   "required_checks": (["database_connectivity", "database_migration", "api_smoke"]
                                       if args.stack == "full-stack" else []),
               },
-              "test_lifecycle": {"setup": [], "cleanup": []}}
+              "test_lifecycle": {"setup": [], "cleanup": []},
+              # Machine anchors are opt-in: a project must name the review kinds
+              # it replaced with a machine anchor before an anchor is accepted.
+              "machine_anchor_reviews": []}
     config["doctor_checks"] = {}
     spec = requirements(config)
     config["commands"] = {key: [] for key in spec["commands"]}
@@ -1027,7 +1091,12 @@ def review_scope(root, config, spec, name):
 
 def check_review(root, config, spec, name, record):
     expected = review_scope(root, config, spec, name)
-    if not isinstance(record, dict) or record.get("status") != "approved":
+    if not isinstance(record, dict):
+        return "人工复核待完成: " + name + " (scope_sha256=" + expected + ")"
+    status = record.get("status")
+    if status == "snapshot":
+        return check_machine_anchor(root, config, name, record, expected)
+    if status != "approved":
         return "人工复核待完成: " + name + " (scope_sha256=" + expected + ")"
     for field in ("reviewer", "decision", "evidence", "sha256"):
         if not isinstance(record.get(field), str) or not record[field].strip():
@@ -1037,6 +1106,37 @@ def check_review(root, config, spec, name, record):
         return "复核证据缺失或内容已变化: " + name
     if record.get("scope_sha256") != expected:
         return "复核范围已变化: " + name + " (scope_sha256=" + expected + ")"
+    return None
+
+
+def machine_anchor_reviews(config):
+    """Review kinds this project replaced with a machine anchor, if any."""
+    allowed = config.get("machine_anchor_reviews", [])
+    return [name for name in allowed if name in MACHINE_ANCHOR_REVIEWS]
+
+
+def check_machine_anchor(root, config, name, record, expected):
+    """A machine anchor replaces a human reviewer, never the evidence or the scope binding.
+
+    The anchor stays valid only while the reviewed scope is unchanged; a scope change
+    invalidates it exactly as it invalidates a human review, so the change must be
+    seen and re-anchored deliberately instead of silently passing.
+    """
+    if name == "acceptance":
+        return "验收复核必须由真人确认，不能用机器锚点: " + name
+    if name not in machine_anchor_reviews(config):
+        return "机器锚点未在 project.json 中启用: " + name
+    # A machine anchor must not claim a human reviewer.
+    if isinstance(record.get("reviewer"), str) and record["reviewer"].strip():
+        return "机器锚点不得填写人工评审人: " + name
+    for field in ("decision", "evidence", "sha256"):
+        if not isinstance(record.get(field), str) or not record[field].strip():
+            return "机器锚点缺少 " + field + ": " + name
+    path = relative_path(root, record["evidence"])
+    if not path.is_file() or not path.stat().st_size or sha(path) != record["sha256"]:
+        return "机器锚点证据缺失或内容已变化: " + name
+    if record.get("scope_sha256") != expected:
+        return "机器锚点范围已变化: " + name + " (scope_sha256=" + expected + ")"
     return None
 
 
@@ -1786,6 +1886,12 @@ def main(argv=None):
     release.add_argument("--apply", action="store_true", help="审阅预览后实际写入 tasks.json")
     release.add_argument("--project", default=".")
     release.set_defaults(func=release_project)
+    anchor = sub.add_parser("review-anchor", help="登记机器锚点快照，替代指定复核项的人工评审")
+    anchor.add_argument("name", choices=sorted(MACHINE_ANCHOR_REVIEWS),
+                         help="复核项名称；验收复核不可用锚点")
+    anchor.add_argument("--project", default=".")
+    anchor.add_argument("--note", help="锚点说明，写入决策字段")
+    anchor.set_defaults(func=review_anchor_project)
     checkpoint = sub.add_parser("checkpoint", help="登记已提交且可恢复的任务或阶段检查点")
     checkpoint.add_argument("--project", default=".")
     target = checkpoint.add_mutually_exclusive_group(required=True)

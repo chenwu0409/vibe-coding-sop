@@ -101,6 +101,45 @@ python -c "import hashlib,pathlib; print(hashlib.sha256(pathlib.Path('.sop/revie
 
 scope 绑定对应阶段及之前的文档、配置；acceptance/release 还绑定源码。证据应放在 .sop 下，避免源码指纹包含审批文件导致循环变化。需求变化会使后续复核过期。初始化只创建 pending 记录。
 
+### 没有独立评审人时的机器锚点
+
+单人项目没有独立评审人，登记人工复核会长期停在 pending，检查项因此被整体忽略。机器锚点把"等人签字"换成"绑范围哈希"：内容不变就继续有效，内容一变立刻失效并要求重新登记。它替代的是复核人，不替代证据与范围绑定。
+
+先在 `project.json` 里声明哪些复核项改用锚点——必须显式声明，不声明就没有这项能力：
+
+```json
+{
+  "machine_anchor_reviews": ["requirements", "design", "release"]
+}
+```
+
+然后登记锚点：
+
+```sh
+python .sop/runtime/sop.py review-anchor requirements --note "单人项目，无独立评审人"
+```
+
+工具写入 `.sop/reviews/requirements.anchor.json`（含锚点历史，`sequence` 递增），并把 state.json 的对应项记为：
+
+```json
+{
+  "status": "snapshot",
+  "reviewer": "",
+  "decision": "机器锚点快照：单人项目，无独立评审人",
+  "evidence": ".sop/reviews/requirements.anchor.json",
+  "sha256": "锚点文件的SHA256",
+  "scope_sha256": "当前范围的scope_sha256"
+}
+```
+
+约束：
+
+- `acceptance` 不可锚点，CLI 不接受该名称；验收复核永远由真人确认。
+- 锚点不得填写人工评审人；`reviewer` 非空即报错，避免机器结果伪装成真人批准。
+- 范围哈希必须等于当前范围，否则报"机器锚点范围已变化"；证据文件必须存在且哈希相符，否则报"机器锚点证据缺失或内容已变化"。
+- 未在 `machine_anchor_reviews` 中声明的复核项，登记锚点会被拒绝。
+- `machine_anchor_reviews` 只接受 constitution/requirements/design/release，不得重复，也不得含 acceptance。
+
 ## 自动证据与范围
 
 `verify` 保存 run ID、执行范围、每个门禁的退出码、脱敏日志哈希、源码指纹、配置哈希和时间。`verify --gate <名称>` 可重复指定已配置门禁，仅为本次影响面产生 `focused-latest.json`；无参数的全量 `verify` 才更新 `latest.json`，L4 只认可全量记录。每条子进程收到相同 `SOP_RUN_ID`；项目据此标记测试租户/数据，cleanup 必须只删除该 run ID 的数据。无命令、setup/cleanup 失败、非零退出、超时、启动失败、执行期间输入变化均失败；`check --stage L4` 再核对全量日志是否存在且未改动。测试数量和跳过项因框架不同由项目测试报告及 validation 明确登记，不能从退出码推断。

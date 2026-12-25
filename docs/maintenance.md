@@ -33,6 +33,8 @@ Obsidian 保存研究过程和复盘；本仓库维护分发版规则、模板�
 0.3.6 新增平台凭据 v3；升级时在 `project.json.platform.source_paths` 明确列出真实应用源码和构建/运行入口，重新用真实编译、冒烟证据运行 `attest-platform`。`release open` 先预览旧范围的未完成任务，再由负责人确认新的交付范围并显式应用；不得仅为通过门禁迁走历史阻塞。可选 `gate_summary_formats`、`gate_artifacts` 要与真实测试命令的输出格式和产物路径一致。
 
 0.3.7 增加 `release_gates`。升级平台项目时把真实 E2E 与 test/build/security/integration 等基础门禁一同列出；旧全量报告缺 E2E 时必须重新验证，不能沿用定向报告。业务项目自己的 E2E 合成机构须带同次 run ID 并在用例及外层 cleanup 中清理。服务版本号从 `-dirty` 改为 `-dirty-短哈希`，更新健康检查与缓存排查脚本的格式断言。
+
+0.3.8 增加机器锚点。没有独立评审人的项目，升级时在 `project.json` 新增 `machine_anchor_reviews`（默认空数组，不需要锚点就不填），再运行 `review-anchor <复核项>` 登记。锚点由工具写入 `.sop/reviews/<复核项>.anchor.json` 和 state.json，不要手写状态。升级前已有人工复核记录的项目保持原样——`approved` 记录仍然有效，不需要转成锚点。验收复核不迁移，仍要真人确认。
 版本升级后，同步更新 `sop_version` 并重新运行验证；只刷新实际受影响的复核。
 
 不能只改版本号，也不要直接用新模板覆盖业务文档。首版保持 0.x，待两个真实项目验证后再评估 1.0。
